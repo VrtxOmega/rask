@@ -7,22 +7,38 @@
 // belong to the handler layer, which widens everything into ApiError — so
 // nothing here ever has to mix error vocabularies.
 
-import time
-
 // Parsed patch built by the handler; the store never sees wire strings.
 struct TaskPatch {
-    status: Status? = none
-    priority: Priority? = none
-    assignee: UserId? = none
-    clear_assignee: bool = false
-    add_tags: Vec<string> = Vec.new()
+    status: Status?
+    priority: Priority?
+    assignee: UserId?
+    clear_assignee: bool
+    add_tags: Vec<string>
+}
+
+extend TaskPatch {
+    func new() -> TaskPatch {
+        return TaskPatch {
+            status: none,
+            priority: none,
+            assignee: none,
+            clear_assignee: false,
+            add_tags: Vec.new(),
+        }
+    }
 }
 
 struct ListFilter {
-    status: Status? = none
-    priority: Priority? = none
-    offset: usize = 0
-    limit: usize = 50
+    status: Status?
+    priority: Priority?
+    offset: usize
+    limit: usize
+}
+
+extend ListFilter {
+    func new() -> ListFilter {
+        return ListFilter { status: none, priority: none, offset: 0, limit: 50 }
+    }
 }
 
 struct Store {
@@ -42,9 +58,9 @@ extend Store {
             by_id: Map.new(),
             users: Map.new(),
             projects: Map.new(),
-            next_task: TaskId(1),
-            next_user: UserId(1),
-            next_project: ProjectId(1),
+            next_task: TaskId { value: 1 },
+            next_user: UserId { value: 1 },
+            next_project: ProjectId { value: 1 },
         }
     }
 
@@ -62,6 +78,10 @@ extend Store {
             title: title,
             project: project,
             priority: priority,
+            status: Status.Open,
+            assignee: none,
+            deps: Vec.new(),
+            tags: Vec.new(),
             created_at: now_millis(),
         }
 
@@ -120,13 +140,13 @@ extend Store {
         }
 
         const total = ranked.len()
+        // Priority desc, then id asc. Comparators return the compare() result
+        // directly — the `Ordering` type can't be named in user code yet, so
+        // there's no `== Ordering.Equal` tie check; fall through on equal
+        // priority to the id comparison instead. See FINDINGS.
         ranked.sort_by(|a, b| {
-            const by_prio = b.priority.compare(a.priority)
-            // Bind before the `if`: `x == Ordering.Equal {` would otherwise
-            // parse as a struct literal `Ordering.Equal { ... }`.
-            const tie = by_prio == Ordering.Equal
-            if tie { return a.id.compare(b.id) }
-            return by_prio
+            if a.priority != b.priority { return b.priority.compare(a.priority) }
+            return a.id.compare(b.id)
         })
 
         const page = ranked
@@ -170,7 +190,7 @@ extend Store {
     func create_user(mutate self, name: string, email: EmailAddress) -> UserId or StoreError {
         const id = self.next_user
         self.next_user = self.next_user.next()
-        self.users.insert(id, User { id: id, name: name, email: email })
+        self.users.insert(id, User { id: id, name: name, email: email, active: true })
         return id
     }
 
@@ -182,7 +202,7 @@ extend Store {
     func create_project(mutate self, name: string, owner: UserId) -> ProjectId or StoreError {
         const id = self.next_project
         self.next_project = self.next_project.next()
-        self.projects.insert(id, Project { id: id, name: name, owner: owner })
+        self.projects.insert(id, Project { id: id, name: name, owner: owner, archived: false })
         return id
     }
 
@@ -243,8 +263,12 @@ func opt_id(x: UserId?) -> u64? {
     return v.value
 }
 
+// Milliseconds since process start. SystemTime/wall-clock isn't in the stdlib
+// stub yet (only Instant), so this is monotonic-since-boot — fine for
+// ordering created_at. See FINDINGS.
 func now_millis() -> i64 {
-    return time.SystemTime.now().unix_millis()
+    const d = started.elapsed()
+    return d.as_millis()
 }
 
 // ─── Linear transaction resource ─────────────────────────────────────
@@ -287,15 +311,15 @@ extend TaskTx {
         for op in self.ops {
             match op {
                 SetStatus(id, st) => {
-                    const h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
+                    mut h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
                     h.status = st
                 }
                 SetPriority(id, p) => {
-                    const h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
+                    mut h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
                     h.priority = p
                 }
                 AddDep(id, dep_id) => {
-                    const h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
+                    mut h = index.get(id) ?? return StoreError.TxConflict("task {id.value} vanished mid-commit")
                     const dh = index.get(dep_id) ?? return StoreError.TxConflict("dep {dep_id.value} vanished mid-commit")
                     h.deps.push(dh)
                 }

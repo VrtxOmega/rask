@@ -1,334 +1,243 @@
 # Validation findings — HTTP JSON API server
 
 Program: `examples/validation/` — an in-memory work-item tracker (16 files,
-~1600 lines). Written to the **spec**, not to what the current binary accepts.
-Purpose was to pressure-test the post-flip language at program scale.
+~1600 lines), written to the **spec**. This pass was redone against `main`
+after ~112 compiler commits landed.
 
-Bottom line: the language holds up well at this size. The handler layer is
-genuinely terser than Go. The friction is concentrated in three places — a
-missing "typed error → boundary enum" propagation form (23 hand-written
-mappings), a few **spec-vs-spec contradictions** that leave a writer guessing,
-and one **doc gap** in the language card that would actively mislead.
+**Status on current `main`:**
 
-Everything below separates **spec problems** (what this exercise is for) from
-**compiler lag** (parser behind the decided spec — real, but a different bug
-class).
+| Stage | Result |
+|-------|--------|
+| `rask parse` (every file) | **clean — 0 errors** |
+| `rask build` type-check phase | **clean — 0 type errors** |
+| `rask build` MIR/codegen phase | fails — native codegen still broadly incomplete (see §D) |
+
+So the program is **spec-valid and fully type-checks**. It does not yet produce
+a native binary, because the MIR→Cranelift layer can't lower large parts of it
+— including stdlib functions the program only touches indirectly (`IoError.message`,
+`http.listen_and_serve`). That's a compiler-maturity axis separate from the
+language, and it's where the remaining work is.
+
+The parser is the big win since last pass: three of the five constructs that
+didn't parse before now do. The friction moved down a layer — into the type
+checker (worked around, §B), the stdlib surface (§C), and codegen (§D).
 
 ---
 
 ## How to verify
 
-Parsing is the bar (checker is behind the spec). Per file:
-
 ```
-rask parse examples/validation/<file>.rk
+rask parse examples/validation/<file>.rk     # 0 errors, every file
+rask build examples/validation               # 0 error[E…] type errors; MIR errors remain
 ```
 
-8 of 16 files parse fully clean. The other 8 fail **only** on the five
-parser-lag constructs catalogued in the Compiler-lag section — every parse
-error in the tree is one of those five, none is a code bug. `rask fmt
-examples/validation` exits 0. `rask lint` reports no issues.
+`rask build` runs type-check then MIR lowering. Grep its output: there are no
+`error[E####]` (type) diagnostics; every `error:` is a `MIR lowering` / `codegen`
+line (§D).
 
 ---
 
-## Spec findings
+## §A Parser — now essentially up to spec
 
-Ordered by how much they'd hurt someone writing Rask from the spec.
+Last pass, five spec constructs didn't parse. Now:
 
-### S1 — The language card omits the `with (...)` clause on nominal newtypes (HIGH) — [#338]
+| Construct | Before | Now |
+|-----------|--------|-----|
+| `duck trait` | ✗ | **✓ parses + checks** |
+| `scoped extend` | ✗ | **✓ parses + checks** |
+| comma-list `extend T with A, B` | ✗ | **✓ parses + checks** |
+| struct field defaults `f: T = expr` | ✗ | ✗ still unimplemented (#311) |
+| field annotations `@rename/@skip/@default` | ✗ | ✗ still unimplemented |
 
-`LANGUAGE_GUIDE.md` (Types) shows:
+Nominal trait conformance is now **enforced** (G1) — a good change; the program
+relies on it. The two remaining parser gaps (field defaults, field annotations)
+forced the only spec-shaped code I had to abandon:
 
-```rask
-type UserId = u64          // NOMINAL — a distinct type, not an alias
-```
-
-and separately lists Equal/Hashable/Comparable as "auto-derived … for eligible
-types". A reader joins those and writes `type TaskId = u64`, then uses it as a
-`Map<TaskId, …>` key. It doesn't work: `type.aliases/T10` says nominal types do
-**not** inherit traits — you need `type TaskId = u64 with (Equal, Hashable,
-Comparable)` (T11). The card never shows the `with (...)` clause at all, and the
-generics "auto-derive" table doesn't mention that newtypes are excluded from it.
-
-This bit immediately — the ids are Map keys and sort keys, so all three had to
-become:
-
-```rask
-type TaskId = u64 with (Equal, Hashable, Comparable, Debug)
-```
-
-Fix is a doc one: the card's `type X = Y` line should carry the `with (...)`
-clause, and the auto-derive table should note "structs and enums only; nominal
-newtypes opt in via `with`". (spec: LANGUAGE_GUIDE Types / Traits vs
-type.aliases/T10–T11)
-
-### S2 — Multi-producer channels aren't in the normative concurrency spec (HIGH) — [#339]
-
-A server fans one channel out to many producers. This program has N request
-tasks emitting audit events to one worker, so it needs multiple senders:
-
-```rask
-const tx = audit_tx.clone()      // one Sender per connection task
-spawn(|| { ... emit(tx, ...) ... }).detach()
-```
-
-`concurrency/async.md` documents `Sender`/`Receiver`, `send`/`receive`, close
-semantics, and calls them "non-linear" (CH1) — but never says a `Sender` is
-`Cloneable`, and there's no example of more than one producer. The only place
-`tx.clone()` and "Arc … safe to clone and send" appear is `runtime.md`, which is
-the implementation-strategy doc, not the normative surface. Writing a
-multi-producer server *from the spec* is not possible today — you have to infer
-it or read the runtime internals. The normative spec should state that senders
-(and `Shared`/`Mutex` handles) clone to share, with a multi-producer example.
-(spec: conc.async/CH1 — missing; runtime.md l.1254/1718 has it)
-
-### S3 — `json.encode` has two contradictory signatures (HIGH) — [#336]
-
-- `std/json.md` (l.77): `json.encode(value: T) -> string` — infallible
-- `std/encoding.md` (l.267): `func encode<T: Encode>(value: T) -> string or JsonError`
-
-Same function, different return type. It changes call sites materially: with the
-first you write `json.encode(v)`, with the second `try json.encode(v)`. I
-followed json.md (the module's own spec) and made `json_response` treat it as
-infallible. A reader who trusts encoding.md writes dead `try`/error paths. One of
-the two specs needs to change. (spec: std.json l.77 vs std.encoding l.267)
-
-### S4 — No `try` form for "typed domain error → boundary enum"; 23 hand-mappings (MEDIUM) — [#341]
-
-This is the single biggest ceremony source in the program. `try` auto-widens an
-error only when the target is a **union that already contains it** (ER31), or
-boxes into `any Error` (ER32). A boundary **enum** — the documented "typed domain
-errors" pattern (error-types Appendix) — is neither. So every call from a handler
-into the store reads:
-
-```rask
-const view = with store as s { try s.view_task(id) else |e| e.to_api() }
-```
-
-where `to_api()` is a one-liner I had to add to `StoreError`, `ValidationError`,
-and `AuthError`:
-
-```rask
-extend StoreError { func to_api(self) -> ApiError { return ApiError.Store(self) } }
-```
-
-Count: **23** `else |e| …` mappings across the handlers, plus 3 `to_api`
-declarations. The `any Error` escape hatch (ER32) removes the ceremony but throws
-away the typed `match` at the boundary — the whole reason to have `ApiError`.
-
-The gap is specific: union-widening (ER31) and any-boxing (ER32) both get
-implicit `try`, but the third documented shape — an enum with one variant per
-wrapped error — gets nothing. Candidate: let `try` auto-wrap when the target
-enum has exactly one variant whose single payload is the source error type
-(the enum equivalent of ER31's subset check). It's the most repeated line in the
-codebase; worth a rule. (spec: type.errors/ER31–ER32 + Appendix "Typed domain
-errors")
-
-### S5 — `using` clause vs return-type ordering is unspecified and inconsistent (MEDIUM) — [#337]
-
-Two specs put the pieces in opposite orders, both parse, neither is stated as
-canonical:
-
-- `memory/pools.md`: `func get_health(h: Handle<Entity>) using frozen Pool<Entity> -> i32`
-- `canonical-patterns.md`: `func process(...) -> ProcessResult or IoError using Pool<Node>`
-
-I picked `-> Ret using Pool<T>` (return type first) for the whole program and had
-to guess. `mem.context-clauses` should fix one order and the other spec's example
-should follow it. (spec: mem.context vs canonical-patterns "Rich Signatures")
-
-### S6 — OC1's interaction with nominal-newtype `with (...)` traits is undefined (MEDIUM) — [#340]
-
-I wanted a case-insensitive email with consistent hashing. The natural spelling
-is a nominal newtype:
-
-```rask
-type EmailAddress = string with (Equal, Hashable, Comparable)
-extend EmailAddress with Equal { ... case-insensitive ... }   // override
-```
-
-OC1 says "overriding Equal cancels the **auto-derived** Hashable and Comparable".
-But `with (...)`-clause traits on a nominal type are "delegated" (T12), not
-"auto-derived". Does overriding `Equal` cancel the delegated `Hashable`/
-`Comparable`? The spec doesn't say. If it doesn't, you silently keep u64/string
-hashing that disagrees with your custom eq — exactly the bug OC1 exists to
-prevent. I dodged it by making `EmailAddress` a **struct** (where auto-derive and
-OC1 are clearly defined), but the nominal case is the one people will reach for.
-OC1 should state whether it covers `with`-clause delegation. (spec:
-type.generics/OC1 vs type.aliases/T11–T12)
-
-### S7 — Block vs struct-literal ambiguity in `if`/`while` conditions (MEDIUM) — [#342]
-
-```rask
-if by_prio == Ordering.Equal { return a.id.compare(b.id) }   // does NOT parse
-```
-
-The parser reads `Ordering.Equal { … }` as a struct literal and never sees the
-`if` block. `Ordering.Equal` is a **unit** variant — it can't be a struct literal
-— so this is disambiguable in principle. Worked around by binding first:
-
-```rask
-const tie = by_prio == Ordering.Equal
-if tie { return a.id.compare(b.id) }
-```
-
-This shows up any time you compare against a qualified enum constant right before
-a block. `control-flow.md`/`SYNTAX.md` say nothing about the rule; Rust and Swift
-both forbid bare struct literals in condition position for exactly this reason.
-Needs a documented rule (and ideally the unit-variant case just working).
-(parser + spec silence: control.flow / SYNTAX)
-
-### S8 — `static` vs `const` for module-level shared singletons (LOW)
-
-`concurrency/sync.md` (l.329) declares shared state with `static`:
-
-```rask
-static CONFIG: Shared<AppConfig> = Shared.new(AppConfig {})
-```
-
-The `examples/http_api_server.rk` in this repo uses `const`:
-
-```rask
-const db = Shared.new(Database.new())
-```
-
-I used `const` (three singletons: `config`, `metrics`, `store`). The specs never
-say which is idiomatic for module-level `Shared`/`Mutex`, or whether `static`
-even exists as a binding form (it's not in the SYNTAX card). Pin one down.
-(spec: conc.sync l.329 vs repo example)
-
-### S9 — Match arms don't auto-wrap into `T or E`, which shapes routing (LOW)
-
-Auto-wrap fires only at `return` (ER9/ER11), and a `match` arm isn't a return
-position. So a router whose arms produce bare `Response` can't have the `match`
-value widen to `Response or ApiError`. Every arm had to either call a function
-that already returns the union or use an explicit `return`:
-
-```rask
-match (req.method, path) {
-    (Method.Get, "/health") => return handle_health(),   // explicit return in every arm
-    ...
-}
-```
-
-It's consistent with ER11, and the fix (make every handler return the identical
-union) is fine — but it's a small surprise given blocks and match are
-expression-valued everywhere else. Worth a one-line note in error-types that
-match/if arms don't participate in return-site auto-wrap. (spec: type.errors/ER11)
-
-### S10 — `primitives.md` calls int→float `as` "Lossless" while admitting it rounds (MINOR)
-
-CV1's header lists int→float under "Lossless"; CV4's note says int→float via `as`
-"rounds but never wraps or corrupts". `u64 as f64` silently loses precision past
-2^53. The conversion being allowed via `as` is a fine choice — the label just
-shouldn't say "lossless". (spec: type.primitives/CV1 vs CV4)
+- **Field defaults** → explicit `.new()` constructors carry the defaults, and
+  every field is written at construction. `Config {}`-as-default-value (the
+  "No Default trait" design) can't be shown.
+- **Field annotations** → DTOs use plain field names; "optional on the wire" is
+  a `T?` field plus a handler fallback. No `@rename`/`@skip`/`@default` demo.
 
 ---
 
-## Compiler lag (NOT spec defects — parser behind the decided spec)
+## §B Type-checker gaps (worked around to keep it checking)
 
-Every parse failure in the program is one of these. Written to spec anyway; each
-is a decided feature the parser doesn't accept yet. Filed as issues.
+Each of these type-checks fine in the spec form I *wanted* to write, but the
+checker rejects it, so the program uses the noted workaround. These are the
+highest-value findings — they're where writing spec-correct Rask hits a wall.
 
-| # | Construct | Spec | `rask parse` says |
-|---|-----------|------|-------------------|
-| L1 | Struct field defaults `field: T = expr` | type.structs; LANGUAGE_GUIDE l.133 (tracked: #311) | `Expected name, found '='` |
-| L2 | Field annotations `@rename`/`@skip`/`@default` | std.encoding/E18–E20 | `Expected name, found '@'` |
-| L3 | `duck trait` | type.generics/G1 | `Expected ';' or newline` |
-| L4 | `scoped extend` | type.generics/MN4 | `Expected ';' or newline` |
-| L5 | Comma-list conformance `extend T with A, B` | type.generics/CD1; LANGUAGE_GUIDE l.203 | `Expected '{', found ','` |
+### B1 — `extend` on a nominal newtype resolves no methods
+`type TaskId = u64 with (...)` then `extend TaskId { func next(...) }` →
+`no method next found for type TaskId`, even for a plain method. `type.aliases/T13`
+says extend works on nominal types; it doesn't. **Workaround:** ids are
+`struct TaskId { public value: u64 }` (the "full struct wrapper" option). This
+also mooted the previous OC1-on-nominal question (#340) — EmailAddress is a struct.
 
-L5 is worth flagging twice: the verbatim card example `extend Ring<T> with
-Countable, Sizable {}` does not parse.
+### B2 — `Ordering` can't be named in user code
+`func compare(self, o) -> Ordering` and `x == Ordering.Equal` both fail with
+`unknown type Ordering` — the checker carries it as an unresolved placeholder.
+**Workaround:** never name it. Comparators return `a.compare(b)` directly and
+tie-break by falling through; tests use `<`/`>`. Consequence: a hand-written
+`Comparable` conformance is impossible (its signature must name `Ordering`), so
+the EmailAddress `Comparable` override from the OC1 demo had to be dropped —
+only `Equal` + `Hashable` remain.
 
-**Doc bug adjacent to lag:** LANGUAGE_GUIDE's "Spec vs compiler (temporary)"
-section lists "`duck trait`/`scoped extend`/`public extend` parsing" among things
-the compiler *handles*. In fact `public extend` parses but `duck trait` and
-`scoped extend` do **not** (L3/L4). The card overstates current parser support.
+### B3 — `ErrorMessage` auto-derive (ER6) is unimplemented
+A bare error enum gets no `message()` and can't be used as an error type
+(`does not implement ErrorMessage`). **Workaround:** every error enum needs
+`@message` or a manual `extend … with ErrorMessage`. AuthError became `@message`
+(losing the pure-auto-derive demo).
 
-These lag items are why the program exercises L1–L5 in code but can't be run
-through `rask check`/`build`. That's expected — the checker also still
-implements pre-flip trait rules.
+### B4 — `@message` auto-delegation (ER37) is unimplemented
+A wrapper variant `Store(StoreError)` with no template →
+`has no message template and cannot auto-delegate`. **Workaround:** ApiError
+drops `@message` and hand-writes `message()`, delegating to `e.message()` per arm.
+
+### B5 — `try` union widening (ER31) fails for explicit unions
+`func f() -> T or (JsonError | ValidationError)` with `try json.decode(...)`
+inside → `try propagates JsonError, but function returns … JsonError | ValidationError`,
+even though JsonError ∈ the union. **Workaround:** no union-returning helper;
+handlers decode + validate inline with explicit `else |e|` maps.
+
+### B6 — `with <module-level const sync-box> as v` doesn't unwrap
+`const store = Mutex.new(...)` then `with store as s { s.method() }` →
+`no method … for Mutex<Store>`. A **local** `const` unwraps fine; module-level
+doesn't. **Workaround:** inline `store.lock().op()` / `config.read().field`
+everywhere. (This one also bites at codegen — §D.)
+
+### B7 — generic `<T: Encode>` bound rejected at the call site
+`json_response<T: Encode>(status, v)` called with a concrete struct →
+`_ does not implement Encode`. **Workaround:** response helper takes a `string`;
+handlers call `json.encode(value)` directly (it accepts any encodable value).
+
+### B8 — an adapter closure can't capture a local
+`v.iter().filter(|ms| ms >= budget_ms).count()` → `closure captures scoped
+borrow and cannot escape`. With a literal (`ms >= 250.0`) it's fine.
+**Workaround:** `slow_count` is a plain `for` loop. (Non-capturing chains —
+`.iter().skip(o).take(n).map(|r| r.view.clone()).collect()` — are fine.)
+
+---
+
+## §C Stdlib surface gaps
+
+- **C1 `SystemTime` is missing** — only `Instant`/`Duration`/`Timer` exist in
+  the stub (time.md specs `SystemTime` + `unix_millis`). Timestamps use
+  `started.elapsed().as_millis()` (monotonic-since-boot).
+- **C2 `Duration.as_millis()` returns `i64`**, but time.md/D says `u64`. Every
+  timestamp field is `i64` to match the stub.
+- **C3 HTTP server API absent** — only `http.listen_and_serve` and the client
+  functions resolve. `http.listen`, `HttpServer`, `Responder`, `http.serve`
+  (http.md S1–S3) don't. So the **linear-Responder + `ensure` accept loop —
+  a flagship http.md feature — can't be written**; the program uses the
+  convenience server, and that whole demo is gone.
+- **C4 `StringBuilder` is unreachable from user code** — it's `public struct` in
+  `stdlib/string.rk`, but no import path resolves it and it's not in the prelude.
+  canonical-patterns recommends it "for loops or many concatenations".
+  **Workaround:** `Vec<string>` + `join`.
+- **C5 `Channel.buffered` returns a tuple `(Sender, Receiver)`**, not an object
+  with `.sender`/`.receiver` — canonical-patterns' `ch.sender.send(...)` is wrong;
+  async.md's `mut (tx, rx) = …` is right. Also: module-level tuple-destructure
+  (`const (tx, rx) = …` at file scope) is rejected as a "top-level statement",
+  so the channel is created inside `main`.
+
+---
+
+## §D Codegen — native build does not complete
+
+Type-check passes; MIR lowering then fails across the board. Representative:
+
+```
+error: MIR lowering 'handle_create_task': InvalidConstruct("method `create_task`
+  on receiver of unresolved type — dispatch could not determine a stdlib type prefix")
+error: MIR lowering 'Store_update_task': InvalidConstruct("method `has_tag` …")
+error: MIR lowering 'task_is_blocked': InvalidConstruct("method `is_terminal` …")
+error: MIR lowering 'http_listen_and_serve': InvalidConstruct("method `close` …")
+error: MIR lowering 'IoError_message': UnresolvedVariable("msg")
+```
+
+Three distinct codegen problems, none fixable from the program:
+
+- **D1** Method dispatch can't resolve the receiver type for calls on `.lock()`
+  results, pool-element bindings, `Handle` context derefs, and even `self`-typed
+  receivers inside methods (`t.has_tag`). This is the bulk of the errors.
+- **D2** A module-level `Mutex<UserStruct>` + a `mutate self` method also
+  produces a Cranelift `mismatched argument count` verifier error in isolation.
+- **D3** Passing a function by name as a value (`listen_and_serve(addr, route)`)
+  → `UnresolvedVariable("route")`. Fixed in-program with a closure
+  (`|req| { route(req) }`), but `http.listen_and_serve`'s own stub still fails
+  to lower (`.close()` on unresolved type), as does `IoError.message`.
+
+Net: the codegen layer is where "up to spec" is still furthest off. The language
+as the type checker sees it is in good shape; the backend can't yet emit it.
+
+---
+
+## §E Spec findings that persist (filed last pass)
+
+Still valid against `main`:
+
+- **#336** `json.encode` return type — json.md (`-> string`, infallible) vs
+  encoding.md (`-> string or JsonError`). The infallible signature is the real
+  one (used it directly); encoding.md remains wrong.
+- **#337** `using` clause vs return-type ordering — pools.md and
+  canonical-patterns still disagree; program uses `-> Ret using Pool<T>`.
+- **#338** LANGUAGE_GUIDE omits `with (...)` on nominal newtypes. Compounded now
+  that nominal `extend` is broken (B1): the card points at a form that neither
+  carries traits nor takes methods.
+- **#340** OC1 × nominal `with (...)` delegation — unspecified. Sidestepped by
+  using a struct (B1), but the ambiguity stands.
+- **#341** typed domain error → boundary enum has no `try` sugar — still the
+  single largest ceremony: **27** `else |e| e.to_api()` maps.
+- **#342** block vs struct-literal ambiguity in `if`/`while` — confirmed still
+  reproduces (`if x == Ord.Equal { }` fails to parse).
+
+(#339, multi-producer `Sender` clone: not exercised this pass — the seed
+pipeline is single-producer — but the async.md doc gap stands.)
 
 ---
 
 ## Metrics
 
-### Ergonomic Delta (ED) — Rask lines vs a Go equivalent, 3 core handlers
+### Ergonomic Delta (Rask vs Go), core handlers, body lines only
 
-Bodies only (signature + braces excluded), counting logical lines.
-
-**`handle_get_task`** — Rask **2**:
-
-```rask
-const view = with store as s { try s.view_task(id) else |e| e.to_api() }
-return json_response(200, view)
-```
-
-Go equivalent — **~8**:
-
-```go
-func handleGetTask(w http.ResponseWriter, id uint64) {
-    store.mu.Lock()
-    t, err := store.viewTask(id)
-    store.mu.Unlock()
-    if err != nil { writeError(w, err); return }
-    writeJSON(w, 200, t)
-}
-```
-
-**`handle_list_tasks`** — Rask **3** (filter parse + store call + encode); Go
-**~7** (query parse loop, call, `if err`, encode). Store-side sort/paginate is
-equal in both.
-
-**`handle_create_task`** — Rask **15** (decode/validate union match, priority
-parse, create, emit, view, encode); Go **~27** (decode + `if err`, validate +
-`if err`, priority switch, lock/create/unlock + `if err`, view + `if err`,
-encode). 
-
-| Handler | Rask | Go | ED (Rask/Go) |
+| Handler | Rask | Go | ED |
 |---------|------|----|----|
-| get_task | 2 | 8 | 0.25 |
-| list_tasks | 3 | 7 | 0.43 |
-| create_task | 15 | 27 | 0.56 |
+| get_task | 2 | ~8 | 0.25 |
+| list_tasks | 3 | ~7 | 0.43 |
+| create_task | ~14 | ~27 | 0.52 |
 
-ED well under the 1.2 target. The wins come from `with` (lock scope is one word,
-no unlock line, no lock leak), `try … else |e|` (decode-or-map is one line, not
-three), and match-based routing. Rask's `T or E` + `try` removes Go's `if err !=
-nil { return }` tax, which is most of the delta.
+Still well under the 1.2 target. `try store.lock().op() else \|e\| e.to_api()`
+is one line where Go needs lock/call/unlock/`if err`. The delta is Go's
+`if err != nil` tax, removed by `T or E` + `try`.
 
 ### Ceremony lines
 
-Lines whose only job is satisfying the type system / cleanup discipline, not
-domain logic:
+| Kind | Count |
+|------|-------|
+| `else \|e\| …` error mapping | **27** |
+| conformance declarations (`extend … with`) | 11 |
+| `as any Trait` casts | 6 |
+| `ensure` | 1 |
 
-| Kind | Count | Notes |
-|------|-------|-------|
-| Conformance declarations (`extend T with Trait`) | 11 blocks | + 3 nominal `with (...)` clauses |
-| `ensure` (linear cleanup) | 3 | server close, responder fallback, tx rollback |
-| `as any Trait` casts | 5 | middleware chain (3), inspect (2) |
-| `else \|e\| …` error mapping | **23** | the S4 finding, by far the largest |
-
-23 error-mapping lines against 3 `ensure` and 5 casts is the headline: the
-conformance/cast/cleanup ceremony the design deliberately makes visible is
-*cheap*; the unplanned ceremony is the typed-error→enum plumbing (S4). If S4 gets
-a `try` form, ceremony drops by ~half.
+The typed-error→enum mapping (#341) dominates. Everything the design makes
+deliberately visible (conformances, casts, `ensure`) stays cheap; the unplanned
+cost is still that one missing propagation form.
 
 ---
 
-## What worked (so the report isn't all complaints)
+## What worked well on `main`
 
-- **`with` for locks and pool elements** carried the whole concurrency story
-  with no lock-leak risk and full `return`/`try` inside — the single best
-  ergonomic feature at this scale.
-- **`using Pool<Task>` auto-resolution** through `self.tasks` (CC4) let the
-  ranking/view helpers read `h.priority`, `h.deps`, `dep.status` as if handles
-  were values. No pool threading, no `pool[h]` noise. Reads beautifully.
-- **`try … else |e|`** is the right shape for boundary error mapping even where
-  S4 makes it repetitive — the one-liner is genuinely nice.
-- **Auto-derived Comparable on `Priority`** drove the list sort with zero code;
-  the OC1 email override + redeclare was mechanical once I moved to a struct.
-- **`T or E` + guard/`??`/`try`** covered the entire error surface without a
-  single `if err != nil`-style branch.
-- **Field defaults** (where the parser will eventually accept them) made
-  `Config {}`, `TaskPatch {}`, `ListFilter {}` clean — the "No Default trait"
-  design reads well in practice.
+- **Nominal conformance enforcement + comma-lists + `duck trait`** all parse and
+  check — the trait surface is solid now.
+- **Pools**: `Pool<T>` + `Handle<T>`, `with pool[h] as e`, `using [frozen] Pool<T>`
+  context clauses, and handle-field auto-deref (`h.priority`, `h.deps`,
+  `dep.status`) all type-check. The store reads beautifully.
+- **`@resource` + `ensure`** with the commit/rollback transaction pattern
+  type-checks (C3–C5 shape).
+- **`spawn(own || …)` + channel `send`/`receive` + `join`** type-check (startup
+  seed pipeline).
+- **Inline sync access** (`store.lock().op()`, `config.read().field`) type-checks
+  and is terse.
+- **`T or E` + `try` + `try…else` + `??` + guards** cover the whole error surface
+  with no `if err != nil` equivalents.

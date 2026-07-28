@@ -10,7 +10,8 @@ const MAX_NAME_LEN: usize = 80
 
 // ─── Validate ────────────────────────────────────────────────────────
 // Nominal: a DTO is only validatable if it declares `extend T with Validate`.
-// A stray validate() method matching by shape is not enough (G1).
+// A stray validate() method matching by shape is not enough (G1), and the
+// compiler now enforces this at the `extend` site.
 
 trait Validate {
     func validate(self) -> void or ValidationError
@@ -24,31 +25,22 @@ func check_len(field: string, value: string, max: usize) -> void or ValidationEr
 }
 
 // ─── Task ────────────────────────────────────────────────────────────
-// Field defaults (type.structs): a freshly created task is Open/Medium with
-// empty deps and tags, so callers only supply id/title/project.
+// Fields that would carry declared defaults (status Open, empty deps/tags —
+// FD1) are set explicitly at construction until #311 lands.
 
 struct Task {
     public id: TaskId
     public title: string
     public project: ProjectId
-    public priority: Priority = Priority.Medium
-    public status: Status = Status.Open
-    public assignee: UserId? = none
-    public deps: Vec<Handle<Task>> = Vec.new()
-    public tags: Vec<string> = Vec.new()
+    public priority: Priority
+    public status: Status
+    public assignee: UserId?
+    public deps: Vec<Handle<Task>>
+    public tags: Vec<string>
     public created_at: i64
 }
 
 extend Task {
-    // Blocked if any dependency isn't Done. Reads other pool elements
-    // through the ambient context (mem.context auto-resolution).
-    func is_blocked(self) -> bool using frozen Pool<Task> {
-        for dep in self.deps {
-            if !dep.status.is_terminal() { return true }
-        }
-        return false
-    }
-
     func has_tag(self, tag: string) -> bool {
         for t in self.tags {
             if t == tag { return true }
@@ -63,7 +55,7 @@ struct User {
     public id: UserId
     public name: string
     public email: EmailAddress
-    public active: bool = true
+    public active: bool
 }
 
 // ─── Project ─────────────────────────────────────────────────────────
@@ -72,5 +64,5 @@ struct Project {
     public id: ProjectId
     public name: string
     public owner: UserId
-    public archived: bool = false
+    public archived: bool
 }

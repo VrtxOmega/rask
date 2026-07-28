@@ -86,17 +86,13 @@ extend RateLimiter with Middleware {
         const key = client_key(req)
         const limit = config.read().rate_limit_per_min
 
-        mut over = false
-        with self.counters as counts {
-            const used = counts.get(key) ?? 0
-            if used >= limit {
-                over = true
-            } else {
-                counts.insert(key, used + 1)
-            }
+        // Inline .lock() per access: `with self.counters as c` on a field
+        // Mutex doesn't unwrap in the current checker (FINDINGS).
+        const used = self.counters.lock().get(key) ?? 0
+        if used >= limit {
+            return MwOutcome.Short(error_response(ApiError.RateLimited(60)))
         }
-
-        if over { return MwOutcome.Short(error_response(ApiError.RateLimited(60))) }
+        self.counters.lock().insert(key, used + 1)
         return MwOutcome.Continue
     }
 }

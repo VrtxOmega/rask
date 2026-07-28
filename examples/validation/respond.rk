@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: (MIT OR Apache-2.0)
 // Turning values and errors into HTTP responses. One place for the
 // Content-Type header and the error-to-status mapping.
+//
+// json.encode is called at each call site rather than through a
+// `<T: Encode>` helper — the checker rejects the Encode bound at the call
+// site (see FINDINGS), but `json.encode` itself takes any encodable value.
 
 import http
 import json
 
-func json_response<T: Encode>(status: u16, value: T) -> Response {
-    // json.encode is infallible for Encode types (std.json J: `-> string`).
-    const body = json.encode(value)
+func json_response(status: u16, body: string) -> Response {
     return Response.new(status, body).with_header("Content-Type", "application/json")
 }
 
 func error_response(e: ApiError) -> Response {
     const payload = ErrorBody { error: e.message(), code: error_code(e) }
-    return Response.new(e.status(), json.encode(payload)).with_header("Content-Type", "application/json")
+    return json_response(e.status(), json.encode(payload))
 }
 
 // Stable machine-readable codes, independent of the human message.

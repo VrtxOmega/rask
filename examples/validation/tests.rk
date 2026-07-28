@@ -3,9 +3,11 @@
 // `rask test` runs these.
 
 test "priority order follows variant order" {
-    assert Priority.Low.compare(Priority.Urgent) == Ordering.Less
-    assert Priority.Urgent.compare(Priority.Low) == Ordering.Greater
-    assert Priority.High.compare(Priority.High) == Ordering.Equal
+    // Compared with the operators — `Ordering` can't be named in user code
+    // yet (FINDINGS), so no `== Ordering.Less`.
+    assert Priority.Low < Priority.Urgent
+    assert Priority.Urgent > Priority.Low
+    assert !(Priority.High < Priority.High)
 }
 
 test "priority parses known labels and rejects the rest" {
@@ -36,8 +38,8 @@ test "ids are distinct values, stepped through .value" {
     assert a != b
 }
 
-test "config defaults construct with zero fields" {
-    const c = Config {}
+test "config carries its defaults" {
+    const c = Config.new()
     assert_eq(c.port, 8080)
     assert_eq(c.host, "0.0.0.0")
     assert c.request_log
@@ -48,8 +50,6 @@ test "validation catches an empty title" {
         title: "",
         project_id: 1,
         priority: "medium",
-        tags: Vec.new(),
-        idempotency_key: "",
     }
     const result = req.validate()
     assert result is ValidationError

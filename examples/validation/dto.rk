@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: (MIT OR Apache-2.0)
 // Wire DTOs. Request types auto-derive Decode, response types auto-derive
-// Encode — no declarations, just compatible public fields (E12). Field
-// annotations (@rename/@skip/@default) shape the JSON without touching the
-// domain types.
+// Encode — no declarations, just compatible public fields (E12).
+//
+// Field annotations (@rename/@skip/@default, std.encoding/E18–E20) are the
+// spec mechanism for reshaping the JSON, but the parser doesn't accept
+// field-level annotations yet — see FINDINGS. So the wire names match the
+// field names, and "optional on the wire" is expressed with `T?` fields plus
+// a fallback in the handler.
 //
 // Enums travel as strings on the wire and are parsed to Priority/Status in
 // the handlers, so the DTOs stay pure data.
@@ -12,27 +16,14 @@ import json
 // ─── Requests ────────────────────────────────────────────────────────
 
 struct CreateTaskRequest {
-    @rename("task_title")
     public title: string
-
     public project_id: u64
-
-    // Optional on the wire; fills in when the client omits it.
-    @default("medium")
-    public priority: string
-
-    @default("[]")
-    public tags: Vec<string>
-
-    // Client-supplied de-dup token. Used for idempotency, never stored or
-    // echoed back, so it's skipped in both directions (E19).
-    @skip
-    public idempotency_key: string
+    public priority: string?     // absent → handler defaults to "medium"
 }
 
 struct UpdateTaskRequest {
     // All optional — absent means "leave unchanged". Missing optionals
-    // decode to none with no @default needed.
+    // decode to none.
     public status: string?
     public priority: string?
     public assignee: u64?
@@ -48,7 +39,6 @@ struct CreateUserRequest {
 
 struct TaskView {
     public id: u64
-    @rename("task_title")
     public title: string
     public project_id: u64
     public priority: string
@@ -83,17 +73,6 @@ struct ErrorBody {
     public code: string
 }
 
-// ─── Query params ────────────────────────────────────────────────────
-// All defaulted, so `ListQuery {}` is the empty query (No Default trait —
-// the field defaults ARE the default value).
-
-struct ListQuery {
-    public status: string? = none
-    public priority: string? = none
-    public offset: usize = 0
-    public limit: usize = 50
-}
-
 // ─── Validation conformances ─────────────────────────────────────────
 // Comma-list conformance: one block claims both traits (CD1). Displayable
 // gives a compact log line; Validate is the request gate.
@@ -101,7 +80,6 @@ struct ListQuery {
 extend CreateTaskRequest with Validate, Displayable {
     func validate(self) -> void or ValidationError {
         try check_len("title", self.title, MAX_TITLE_LEN)
-        if self.tags.len() > 20 { return ValidationError.TooLong("tags", 20) }
         return
     }
 
@@ -112,8 +90,8 @@ extend CreateTaskRequest with Validate, Displayable {
 
 extend UpdateTaskRequest with Validate {
     func validate(self) -> void or ValidationError {
-        // Nothing to length-check; the enum parses happen in the handler
-        // where a bad value becomes ValidationError.BadEnum.
+        // Enum parses happen in the handler where a bad value becomes
+        // ValidationError.BadEnum; only the tag count is bounded here.
         if self.add_tags? as tags {
             if tags.len() > 20 { return ValidationError.TooLong("add_tags", 20) }
         }
@@ -122,7 +100,7 @@ extend UpdateTaskRequest with Validate {
 }
 
 // public extend: the conformance is part of the crate's public API surface,
-// so it's declared public (never inferred — TR/G1).
+// so it's declared public (never inferred — G1).
 public extend CreateUserRequest with Validate {
     func validate(self) -> void or ValidationError {
         try check_len("name", self.name, MAX_NAME_LEN)

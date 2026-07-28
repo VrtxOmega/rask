@@ -38,9 +38,11 @@ func handle_inspect() -> Response or ApiError {
         BuildInfo { version: "0.1.0", commit: "dev" } as any Inspectable,
     ])
 
-    mut sb = StringBuilder.new()
+    // StringBuilder (canonical-patterns' pick for this) isn't reachable from
+    // user code yet — see FINDINGS — so collect and join instead.
+    mut lines = Vec.new()
     for it in items {
-        sb.push("{it.describe()}\n")
+        lines.push(it.describe())
     }
-    return Response.ok(sb.build())
+    return Response.ok(lines.join("\n"))
 }
