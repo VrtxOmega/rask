@@ -67,14 +67,14 @@ Each of these type-checks fine in the spec form I *wanted* to write, but the
 checker rejects it, so the program uses the noted workaround. These are the
 highest-value findings — they're where writing spec-correct Rask hits a wall.
 
-### B1 — `extend` on a nominal newtype resolves no methods
+### B1 — `extend` on a nominal newtype resolves no methods — [#445]
 `type TaskId = u64 with (...)` then `extend TaskId { func next(...) }` →
 `no method next found for type TaskId`, even for a plain method. `type.aliases/T13`
 says extend works on nominal types; it doesn't. **Workaround:** ids are
 `struct TaskId { public value: u64 }` (the "full struct wrapper" option). This
 also mooted the previous OC1-on-nominal question (#340) — EmailAddress is a struct.
 
-### B2 — `Ordering` can't be named in user code
+### B2 — `Ordering` can't be named in user code — [#406]
 `func compare(self, o) -> Ordering` and `x == Ordering.Equal` both fail with
 `unknown type Ordering` — the checker carries it as an unresolved placeholder.
 **Workaround:** never name it. Comparators return `a.compare(b)` directly and
@@ -83,35 +83,35 @@ tie-break by falling through; tests use `<`/`>`. Consequence: a hand-written
 the EmailAddress `Comparable` override from the OC1 demo had to be dropped —
 only `Equal` + `Hashable` remain.
 
-### B3 — `ErrorMessage` auto-derive (ER6) is unimplemented
+### B3 — `ErrorMessage` auto-derive (ER6) is unimplemented — [#378]
 A bare error enum gets no `message()` and can't be used as an error type
 (`does not implement ErrorMessage`). **Workaround:** every error enum needs
 `@message` or a manual `extend … with ErrorMessage`. AuthError became `@message`
 (losing the pure-auto-derive demo).
 
-### B4 — `@message` auto-delegation (ER37) is unimplemented
+### B4 — `@message` auto-delegation (ER37) is unimplemented — [#446]
 A wrapper variant `Store(StoreError)` with no template →
 `has no message template and cannot auto-delegate`. **Workaround:** ApiError
 drops `@message` and hand-writes `message()`, delegating to `e.message()` per arm.
 
-### B5 — `try` union widening (ER31) fails for explicit unions
+### B5 — `try` union widening (ER31) fails for explicit unions — [#447]
 `func f() -> T or (JsonError | ValidationError)` with `try json.decode(...)`
 inside → `try propagates JsonError, but function returns … JsonError | ValidationError`,
 even though JsonError ∈ the union. **Workaround:** no union-returning helper;
 handlers decode + validate inline with explicit `else |e|` maps.
 
-### B6 — `with <module-level const sync-box> as v` doesn't unwrap
+### B6 — `with <module-level const sync-box> as v` doesn't unwrap — [#448] (follow-up to #268)
 `const store = Mutex.new(...)` then `with store as s { s.method() }` →
 `no method … for Mutex<Store>`. A **local** `const` unwraps fine; module-level
 doesn't. **Workaround:** inline `store.lock().op()` / `config.read().field`
 everywhere. (This one also bites at codegen — §D.)
 
-### B7 — generic `<T: Encode>` bound rejected at the call site
+### B7 — generic `<T: Encode>` bound rejected at the call site — [#449]
 `json_response<T: Encode>(status, v)` called with a concrete struct →
 `_ does not implement Encode`. **Workaround:** response helper takes a `string`;
 handlers call `json.encode(value)` directly (it accepts any encodable value).
 
-### B8 — an adapter closure can't capture a local
+### B8 — an adapter closure can't capture a local — [#450]
 `v.iter().filter(|ms| ms >= budget_ms).count()` → `closure captures scoped
 borrow and cannot escape`. With a literal (`ms >= 250.0`) it's fine.
 **Workaround:** `slow_count` is a plain `for` loop. (Non-capturing chains —
@@ -121,21 +121,21 @@ borrow and cannot escape`. With a literal (`ms >= 250.0`) it's fine.
 
 ## §C Stdlib surface gaps
 
-- **C1 `SystemTime` is missing** — only `Instant`/`Duration`/`Timer` exist in
+- **C1 `SystemTime` is missing** ([#451]) — only `Instant`/`Duration`/`Timer` exist in
   the stub (time.md specs `SystemTime` + `unix_millis`). Timestamps use
   `started.elapsed().as_millis()` (monotonic-since-boot).
-- **C2 `Duration.as_millis()` returns `i64`**, but time.md/D says `u64`. Every
+- **C2 `Duration.as_millis()` returns `i64`** ([#451]), but time.md/D says `u64`. Every
   timestamp field is `i64` to match the stub.
-- **C3 HTTP server API absent** — only `http.listen_and_serve` and the client
+- **C3 HTTP server API absent** ([#452]) — only `http.listen_and_serve` and the client
   functions resolve. `http.listen`, `HttpServer`, `Responder`, `http.serve`
   (http.md S1–S3) don't. So the **linear-Responder + `ensure` accept loop —
   a flagship http.md feature — can't be written**; the program uses the
   convenience server, and that whole demo is gone.
-- **C4 `StringBuilder` is unreachable from user code** — it's `public struct` in
+- **C4 `StringBuilder` is unreachable from user code** ([#453]) — it's `public struct` in
   `stdlib/string.rk`, but no import path resolves it and it's not in the prelude.
   canonical-patterns recommends it "for loops or many concatenations".
   **Workaround:** `Vec<string>` + `join`.
-- **C5 `Channel.buffered` returns a tuple `(Sender, Receiver)`**, not an object
+- **C5 `Channel.buffered` returns a tuple `(Sender, Receiver)`** ([#359]), not an object
   with `.sender`/`.receiver` — canonical-patterns' `ch.sender.send(...)` is wrong;
   async.md's `mut (tx, rx) = …` is right. Also: module-level tuple-destructure
   (`const (tx, rx) = …` at file scope) is rejected as a "top-level statement",
@@ -143,7 +143,7 @@ borrow and cannot escape`. With a literal (`ms >= 250.0`) it's fine.
 
 ---
 
-## §D Codegen — native build does not complete
+## §D Codegen — native build does not complete — [#454] (umbrella #203)
 
 Type-check passes; MIR lowering then fails across the board. Representative:
 
